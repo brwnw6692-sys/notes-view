@@ -21,7 +21,9 @@ L.rectangle(AOI, { color: "#39b0b8", weight: 1.5, fill: false, dashArray: "2 4",
 map.createPane("peoplesPane");               // the texture layer sits below borders and events
 map.getPane("peoplesPane").style.zIndex = 350;
 
-const events = L.layerGroup().addTo(map);   // where something is happening (foreground)
+const events = L.layerGroup().addTo(map);
+const anomalies = L.layerGroup().addTo(map); // where today is unlike usual (the main layer)
+let showHeat = false;                        // raw message heat now sits behind a toggle   // where something is happening (foreground)
 const gaps = L.layerGroup();                 // unwatched hot cells (behind a toggle)
 const borders = L.layerGroup().addTo(map);   // the canvas: states & provinces (knowledge base)
 const peoples = L.layerGroup();              // who lives where: ethnicity & sect (behind a toggle)
@@ -171,14 +173,56 @@ function drawGaps(snap) {
   }
 }
 
+const SIGNAL_LABEL = { mentions: "reports naming this area", events: "violent events (graded)",
+  silence: "abnormal silence" };
+const LEVEL_COLOR = { red: "#c22e2e", orange: "#e8743b" };
+const STATUS_MARK = { confirmed: "✔✔", corroborated: "✔" };
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;",
+    '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function drawAnomalies(snap) {
+  anomalies.clearLayers();
+  const s = BASE_DEG / 2;
+  for (const a of snap.anomalies || []) {
+    L.rectangle([[a.lat - s, a.lon - s], [a.lat + s, a.lon + s]], {
+      color: LEVEL_COLOR[a.level], weight: 2, fillColor: LEVEL_COLOR[a.level],
+      fillOpacity: a.level === "red" ? 0.35 : 0.2,
+    }).bindTooltip(`${a.level} — click for why`).on("click", () => showAnomaly(a, snap)).addTo(anomalies);
+  }
+}
+
+function showAnomaly(a, snap) {
+  const k = knowledgeAt(a.lat, a.lon);
+  const where = k.province ? `${k.province}${k.country ? " · " + k.country : ""}` : "unknown area";
+  const lines = a.signals.map((g) =>
+    `<div class="il">⚠ ${SIGNAL_LABEL[g.signal] || g.signal}: <b>${g.observed}</b> in last 24h, usually ${g.expected}/day</div>`);
+  const evs = (snap.events || []).filter((e) => e.cell === a.cell).slice(0, 12).map((e) => {
+    const t = new Date(e.started_at).toISOString().slice(5, 16).replace("T", " ");
+    const hurt = [e.killed ? `${e.killed} killed` : "", e.wounded ? `${e.wounded} wounded` : ""].filter(Boolean).join(", ");
+    return `<div class="il">${STATUS_MARK[e.status] || ""} <b>${esc(e.subtype)}</b> · ${t}${hurt ? " · " + hurt : ""}` +
+      `<br><span class="dim" dir="auto">${esc(e.snippet)}</span></div>`;
+  });
+  $("info").innerHTML = `<button id="infoClose">×</button>` +
+    `<div class="il">📍 <b>${esc(where)}</b> · <span style="color:${LEVEL_COLOR[a.level]}">${a.level}</span></div>` +
+    lines.join("") + (evs.length ? `<div class="il dim">graded events here, last 72h:</div>` + evs.join("") : "");
+  $("info").style.display = "block";
+  $("infoClose").onclick = () => { $("info").style.display = "none"; };
+}
+
 function draw(snap) {
   lastSnap = snap;
-  drawEvents(snap);
+  drawAnomalies(snap);
+  if (showHeat) drawEvents(snap); else events.clearLayers();
   if (map.hasLayer(gaps)) drawGaps(snap);
   const age = Math.max(0, Math.round((Date.now() - new Date(snap.generated_at)) / 60000));
-  const headline = snap.active.length
-    ? `<b>${snap.active.length}</b> place${snap.active.length > 1 ? "s" : ""} active now`
-    : `No activity located yet`;
+  const reds = (snap.anomalies || []).filter((a) => a.level === "red").length;
+  const oranges = (snap.anomalies || []).length - reds;
+  const headline = snap.anomalies && snap.anomalies.length
+    ? `<b style="color:#c22e2e">${reds}</b> red, <b style="color:#e8743b">${oranges}</b> orange — unlike usual`
+    : `Nothing unlike usual right now`;
   $("status").innerHTML =
     `${headline}. Watching <b>${snap.covered_hot_cells}</b> of ${snap.hot_cells} populated cells ` +
     `(${snap.blind.length} still unwatched). ` +
@@ -284,6 +328,13 @@ function demo() {
     cells.push({ lat, lon, level: lvl, count: n, recent: rec, lenses, affil, heat: 6 + Math.random() * 4 });
   draw({ generated_at: new Date().toISOString(), coverage_pct: 37, hot_cells: 295,
          covered_hot_cells: 109, active: cells,
+         anomalies: [{ cell: "c3901", lat: 31.75, lon: 34.75, level: "red",
+                       signals: [{ signal: "events", observed: 5, expected: 0.3 }], top_types: { air_drone_strike: 5 } },
+                     { cell: "c4920", lat: 36.75, lon: 44.25, level: "orange",
+                       signals: [{ signal: "silence", observed: 1, expected: 31.0 }], top_types: {} }],
+         events: [{ cell: "c3901", lat: 31.5, lon: 34.45, type: "explosions_remote_violence",
+                    subtype: "air_drone_strike", status: "confirmed", started_at: new Date().toISOString(),
+                    killed: 2, wounded: 4, n_sources: 3, snippet: "غارة إسرائيلية على مخيم النصيرات" }],
          blind: [{ lat: 36.2, lon: 37.16, heat: 7 }, { lat: 15.37, lon: 44.19, heat: 7 }] });
   $("status").innerHTML += "<br><i>(demo data)</i>";
 }
@@ -295,6 +346,10 @@ $("analysis").onclick = loadAssessment;
 $("toggleBlind").addEventListener("change", (e) => {
   if (e.target.checked) { map.addLayer(gaps); if (lastSnap) drawGaps(lastSnap); }
   else { map.removeLayer(gaps); }
+});
+$("toggleHeat").addEventListener("change", (e) => {
+  showHeat = e.target.checked;
+  if (lastSnap) draw(lastSnap);
 });
 $("toggleBorders").addEventListener("change", (e) => {
   if (e.target.checked) map.addLayer(borders); else map.removeLayer(borders);
